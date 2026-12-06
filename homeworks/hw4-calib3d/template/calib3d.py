@@ -18,49 +18,91 @@ def read_image(path):
 def board_points(columns, rows, square_m):
     """Внутренние углы шахматки: row-major, все расстояния в метрах."""
     # сетка XY, масштаб, Z=0
-    raise NotImplementedError("TODO 1")
+    points = np.zeros((rows * columns, 3), np.float32)
+    points[:, :2] = np.indices((rows, columns))[::-1].reshape(2, -1).T * square_m
+    return points
 
 
 def reprojection_errors(objects, images, K, distortion, rvecs, tvecs):
     """Для каждой позы sqrt(mean(||проекция-наблюдение||²)), в пикселях."""
     # projectPoints и RMS по двумерным евклидовым ошибкам
-    raise NotImplementedError("TODO 2")
+    errors = []
+    for obj, img, r, t in zip(objects, images, rvecs, tvecs, strict=True):
+        projected, _ = cv2.projectPoints(obj, r, t, K, distortion)
+        residual = projected.reshape(-1, 2) - img.reshape(-1, 2)
+        errors.append(np.sqrt(np.mean(np.sum(residual ** 2, axis=1))))
+    return np.array(errors)
 
 
 def calibrate(objects, images, image_size):
     """Вернуть RMS, K, dist, rvecs, tvecs, per_image; image_size=(W,H)."""
     # проверить набор, calibrateCamera, ошибки по позам
-    raise NotImplementedError("TODO 3")
+    if len(objects) < 3 or len(objects) != len(images):
+        raise ValueError("Нужны соответствия минимум для трёх поз")
+    objects = [np.asarray(p, np.float32) for p in objects]
+    images = [np.asarray(p, np.float32) for p in images]
+    rms, K, dist, r, t = cv2.calibrateCamera(objects, images, tuple(image_size), None, None)
+    return rms, K, dist, r, t, reprojection_errors(objects, images, K, dist, r, t)
 
 
 def plane_measure(pixels, K, distortion, rvec, tvec):
     """Луч из пикселя пересечь с Z=0 доски; вернуть точки в СК доски (метры)."""
     # undistortPoints, R.T, центр камеры, пересечение лучей с плоскостью
-    raise NotImplementedError("TODO 4")
+    xy = cv2.undistortPoints(np.float64(pixels).reshape(-1, 1, 2), K, distortion).reshape(-1, 2)
+    R, _ = cv2.Rodrigues(rvec)
+    center = -R.T @ np.asarray(tvec).reshape(3)
+    rays = np.column_stack((xy, np.ones(len(xy)))) @ R
+    if np.any(np.isclose(rays[:, 2], 0)):
+        raise ValueError("Луч параллелен плоскости")
+    return center - rays * (center[2] / rays[:, 2:3])
 
 
 def disparity_metrics(prediction, truth, valid):
     """bad-2.0 в %, RMSE в px; маска GT обязательна, невалидный prediction — ошибка."""
     # маска GT, покрытие, bad2 с учётом пропусков, RMSE
-    raise NotImplementedError("TODO 5")
+    mask = np.asarray(valid, bool) & np.isfinite(truth) & (truth > 0)
+    if not mask.any():
+        raise ValueError("Пустая маска GT")
+    pred = prediction[mask]
+    covered = np.isfinite(pred) & (pred > 0)
+    error = pred - truth[mask]
+    return dict(valid_pixels=len(pred), coverage_pct=100 * covered.mean(),
+                bad2_pct=100 * np.mean(~covered | (np.abs(error) > 2)),
+                rmse_px=float(np.sqrt(np.mean(error ** 2))) if covered.all() else None)
 
 
 def stereo_depth(disparity, focal_px, baseline_m, doffs=0.0):
     """Z=fB/(d+doffs); неизвестная/неположительная диспаратность → NaN."""
     # валидация единиц, маска, глубина без деления на ноль
-    raise NotImplementedError("TODO 6")
+    if focal_px <= 0 or baseline_m <= 0:
+        raise ValueError("Фокус и база должны быть положительными")
+    denominator = disparity + doffs
+    valid = np.isfinite(denominator) & (disparity > 0) & (denominator > 0)
+    depth = np.full(disparity.shape, np.nan)
+    return np.divide(focal_px * baseline_m, denominator, out=depth, where=valid)
 
 
 def sgbm(left, right, num_disparities=32, block_size=5):
     """Вход — ректифицированная пара. OpenCV fixed point /16 → пиксели."""
     # параметры SGBM, compute, float /16, маска пропусков
-    raise NotImplementedError("TODO 7")
+    if num_disparities <= 0 or num_disparities % 16 or block_size <= 0 or block_size % 2 == 0:
+        raise ValueError("Диапазон кратен 16, размер блока положителен и нечётен")
+    channels = 1 if left.ndim == 2 else left.shape[2]
+    weight = channels * block_size ** 2
+    matcher = cv2.StereoSGBM_create(numDisparities=num_disparities, blockSize=block_size,
+                                    P1=8 * weight, P2=32 * weight)
+    disparity = matcher.compute(left, right).astype(np.float32) / 16
+    disparity[disparity <= 0] = np.nan
+    return disparity
 
 
 def point_cloud(depth, K):
     """Плотное XYZ в системе левой камеры; пиксели отсчитываются от (0,0)."""
     # сетка uv, Z, X=(u-cx)Z/fx, Y=(v-cy)Z/fy
-    raise NotImplementedError("TODO 8")
+    v, u = np.indices(depth.shape)
+    x = (u - K[0, 2]) * depth / K[0, 0]
+    y = (v - K[1, 2]) * depth / K[1, 1]
+    return np.stack((x, y, depth), axis=-1)
 
 
 def write_ply(path, xyz, colors):
